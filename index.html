@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<title>VR SBS + Игры + Рука + PS5</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; background: #000; color: #8cf7ff; overflow: hidden; font: 600 12px/1.25 sans-serif; touch-action: none; }
+  .sbs { display: flex; width: 100vw; height: 100vh; }
+  .eye { flex: 1; position: relative; overflow: hidden; border-right: 2px solid #000; }
+  canvas { width: 100%; height: 100%; display: block; }
+  #cam { display: none; }
+  #start {
+    position: fixed; z-index: 20; inset: 0; margin: auto;
+    width: 300px; height: 64px; border: 0; border-radius: 14px;
+    background: #00b7ff; color: #02121b; font: 700 16px sans-serif;
+  }
+</style>
+<link rel="manifest" href="manifest.json">
+</head>
+<body>
+<button id="start">СТАРТ НА ВЕСЬ ЭКРАН</button>
+<video id="cam" autoplay playsinline muted></video>
+<div class="sbs">
+  <div class="eye"><canvas id="cL"></canvas></div>
+  <div class="eye"><canvas id="cR"></canvas></div>
+</div>
+<script>
+const cam = document.getElementById("cam");
+const cL = document.getElementById("cL");
+const cR = document.getElementById("cR");
+const ctxL = cL.getContext("2d");
+const ctxR = cR.getContext("2d");
+const startBtn = document.getElementById("start");
+
+const HAND_BONES = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20],
+  [5,9],[9,13],[13,17]
+];
+const TIPS = new Set([4, 8, 12, 16, 20]);
+const SCENES = ["room", "arena"];
+const SCENE_NAMES = { room: "Комната", arena: "Арена" };
+const MODES = ["targets", "cubes", "free"];
+const MODE_NAMES = { targets: "Тир", cubes: "Кубы", free: "Свободно" };
+
+let sceneIdx = 0;
+let modeIdx = 0;
+let score = 0;
+let flash = 0;
+let prevSceneBtn = false;
+let prevModeBtn = false;
+let prevFireBtn = false;
+
+let handLandmarker = null;
+let handPts = null;
+let lastVideoTime = -1;
+let baseAlpha = null;
+let head = { yaw: 0, pitch: 0, roll: 0 };
+let pos = { x: 0, z: 0 };
+let statusMsg = "Готово";
+let running = false;
+
+let jumpY = 0, jumpVel = 0, prevHandY = null, lastJumpMs = 0;
+function triggerJump() {
+  const now = performance.now();
+  if (jumpY <= 0.01 && now - lastJumpMs > 280) {
+    jumpVel = 0.14;
+    lastJumpMs = now;
+  }
+}
+window.addEventListener("devicemotion", (e) => {
+  const a = e.acceleration;
+  if (a && a.y != null && a.y > 6.5) triggerJump();
+});
+window.addEventListener("keydown", (e) => {
+  if (e.code === "KeyJ") triggerJump();
+});
+
+
+let gpsOrigin = null, gpsOff = { x: 0, z: 0 }, gpsAcc = null;
+function startGPS() {
+  if (!navigator.geolocation) return;
+  navigator.geolocation.watchPosition((g) => {
+    const { latitude: lat, longitude: lon, accuracy: acc } = g.coords;
+    gpsAcc = Math.round(acc);
+    if (acc > 25) return;
+    if (!gpsOrigin) { gpsOrigin = { lat, lon }; return; }
+    const mLat = 111320;
+    const mLon = 111320 * Math.cos(gpsOrigin.lat * Math.PI / 180);
+    const nx = (lon - gpsOrigin.lon) * mLon;
+    const nz = (lat - gpsOrigin.lat) * mLat;
+    if (Math.hypot(nx - gpsOff.x, nz - gpsOff.z) >= 0.4) {
+      gpsOff.x = Math.max(-2.4, Math.min(2.4, nx));
+      gpsOff.z = Math.max(-1.0, Math.min(3.5, nz));
+      pos.x = gpsOff.x;
+      pos.z = gpsOff.z;
+    }
+  }, () => { gpsAcc = -1; }, { enableHighAccuracy: true, maximumAge: 500, timeout: 10000 });
+}
+
+
+const items = [];
+function spawnItem() {
+  const mode = MODES[modeIdx];
+  if (mode === "targets") {
+    items.push({
+      x: (Math.random() - 0.5) * 3.2,
+      y: -0.5 + Math.random() * 1.4,
+      z: 2.2 + Math.random() * 2.2,
+      r: 0.34,
+      vx: (Math.random() - 0.5) * 0.015,
+      vz: 0,
+      color: "#ff4d6d"
+    });
+  } else if (mode === "cubes") {
+    items.push({
+      x: (Math.random() - 0.5) * 2.2,
+      y: -0.3 + Math.random() * 0.9,
+      z: 5.5,
+      r: 0.36,
+      vx: 0,
+      vz: -0.045,
+      color: "#ffbe0b"
+    });
+  }
+}
+for (let i = 0; i < 4; i++) spawnItem();
+
+async function enterFullscreen() {
+  try {
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+      await document.documentElement.requestFullscreen({ navigationUI: "hide" });
+    }
+    if (screen.orientation && screen.orientation.lock) {
+      await screen.orientation.lock("landscape");
+    }
+  } catch (_) {}
+}
+
+function resize() {
+  const w = Math.max(1, Math.floor(window.innerWidth / 2));
+  const h = Math.max(1, window.innerHeight);
+  cL.width = cR.width = w;
+  cL.height = cR.height = h;
+}
+window.addEventListener("resize", resize);
+resize();
+
+function nextScene() { sceneIdx = (sceneIdx + 1) % SCENES.length; }
+function nextMode() {
+  modeIdx = (modeIdx + 1) % MODES.length;
+  items.length = 0;
+  for (let i = 0; i < 4; i++) spawnItem();
+}
+
+window.addEventListener("dblclick", nextScene);
+window.addEventListener("pointerup", () => { if (running) enterFullscreen(); });
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" || e.code === "KeyR") nextScene();
+  if (e.code === "KeyG") nextMode();
+});
+
+window.addEventListener("deviceorientation", (e) => {
+  if (e.alpha == null) return;
+  if (baseAlpha == null) baseAlpha = e.alpha;
+  const ang = (screen.orientation && screen.orientation.angle) || 0;
+  head.yaw = e.alpha - baseAlpha;
+  head.pitch = ang === 90 ? -(e.gamma || 0) - 90 : (ang === 270 || ang === -90) ? (e.gamma || 0) - 90 : (e.beta || 0) - 90;
+  head.roll = ang === 90 ? (e.beta || 0) : (ang === 270 || ang === -90) ? -(e.beta || 0) : -(e.gamma || 0);
+}, true);
+
+function readPS5() {
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  const gp = Array.from(pads).find(Boolean);
+  if (!gp) return { connected: false, lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0, sceneDown: false, modeDown: false, fireDown: false, fsDown: false };
+  return {
+    connected: true,
+    lx: +(gp.axes[0] || 0).toFixed(2),
+    ly: +(gp.axes[1] || 0).toFixed(2),
+    rx: +(gp.axes[2] || 0).toFixed(2),
+    ry: +(gp.axes[3] || 0).toFixed(2),
+    l2: +(gp.buttons[6] ? gp.buttons[6].value : 0).toFixed(2),
+    r2: +(gp.buttons[7] ? gp.buttons[7].value : 0).toFixed(2),
+    sceneDown: Boolean((gp.buttons[3] && gp.buttons[3].pressed) || (gp.buttons[5] && gp.buttons[5].pressed)),
+    modeDown: Boolean((gp.buttons[2] && gp.buttons[2].pressed) || (gp.buttons[4] && gp.buttons[4].pressed)),
+    fireDown: Boolean((gp.buttons[0] && gp.buttons[0].pressed) || (gp.buttons[1] && gp.buttons[1].pressed) || (gp.buttons[7] && gp.buttons[7].value > 0.45)),
+    fsDown: Boolean(gp.buttons[9] && gp.buttons[9].pressed)
+  };
+}
+
+function project(x, y, z, w, h, eyeShift) {
+  const yawRad = (-head.yaw * Math.PI) / 180;
+  const pitchRad = (head.pitch * Math.PI) / 180;
+  const dx = x - pos.x - eyeShift;
+  const dy = y - jumpY;
+  const dz = z - pos.z;
+
+  const cosY = Math.cos(yawRad), sinY = Math.sin(yawRad);
+  const rx = dx * cosY - dz * sinY;
+  const rz = dx * sinY + dz * cosY;
+
+  const cosP = Math.cos(pitchRad), sinP = Math.sin(pitchRad);
+  const ry = dy * cosP - rz * sinP;
+  const fz = dy * sinP + rz * cosP;
+
+  if (fz <= 0.15) return null;
+  const fov = Math.min(w, h) * 0.9;
+  return { sx: w * 0.5 + (rx / fz) * fov, sy: h * 0.5 - (ry / fz) * fov, scale: fov / fz };
+}
+
+function drawSeg(ctx, a, b, w, h, eyeShift) {
+  const p1 = project(a[0], a[1], a[2], w, h, eyeShift);
+  const p2 = project(b[0], b[1], b[2], w, h, eyeShift);
+  if (!p1 || !p2) return;
+  ctx.beginPath();
+  ctx.moveTo(p1.sx, p1.sy);
+  ctx.lineTo(p2.sx, p2.sy);
+  ctx.stroke();
+}
+
+function drawRoom(ctx, w, h, eyeShift) {
+  ctx.fillStyle = "#06101a";
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = "#2dd4ff";
+  ctx.lineWidth = 1.5;
+  const x0 = -3, x1 = 3, y0 = -1.4, y1 = 1.9, z0 = 0.6, z1 = 6.6;
+  for (let i = 0; i <= 6; i++) {
+    const t = i / 6;
+    const x = x0 + (x1 - x0) * t;
+    const z = z0 + (z1 - z0) * t;
+    drawSeg(ctx, [x, y0, z0], [x, y0, z1], w, h, eyeShift);
+    drawSeg(ctx, [x0, y0, z], [x1, y0, z], w, h, eyeShift);
+    drawSeg(ctx, [x, y1, z0], [x, y1, z1], w, h, eyeShift);
+    drawSeg(ctx, [x0, y1, z], [x1, y1, z], w, h, eyeShift);
+  }
+  ctx.strokeStyle = "#38bdf8";
+  [[x0,z0],[x1,z0],[x1,z1],[x0,z1]].forEach(([cx, cz]) => {
+    drawSeg(ctx, [cx, y0, cz], [cx, y1, cz], w, h, eyeShift);
+  });
+}
+
+function drawArena(ctx, w, h, eyeShift) {
+  ctx.fillStyle = "#160a0d";
+  ctx.fillRect(0, 0, w, h);
+  const y0 = -1.4, yWall = 1.5, radius = 6.2, segs = 16;
+  ctx.strokeStyle = "#ff8c2b";
+  ctx.lineWidth = 1.7;
+  for (let i = 0; i < segs; i++) {
+    const a1 = (i / segs) * Math.PI * 2;
+    const a2 = ((i + 1) / segs) * Math.PI * 2;
+    const x1 = Math.cos(a1) * radius, z1 = 3.2 + Math.sin(a1) * radius;
+    const x2 = Math.cos(a2) * radius, z2 = 3.2 + Math.sin(a2) * radius;
+    drawSeg(ctx, [x1, y0, z1], [x2, y0, z2], w, h, eyeShift);
+    drawSeg(ctx, [x1, yWall, z1], [x2, yWall, z2], w, h, eyeShift);
+    if (i % 2 === 0) drawSeg(ctx, [x1, y0, z1], [x1, yWall, z1], w, h, eyeShift);
+  }
+}
+
+function drawHandSticks(ctx, w, h, shiftPx) {
+  if (!handPts) return;
+  ctx.strokeStyle = "#39ff88";
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  for (const [i, j] of HAND_BONES) {
+    const a = handPts[i], b = handPts[j];
+    ctx.beginPath();
+    ctx.moveTo(a.x * w + shiftPx, a.y * h);
+    ctx.lineTo(b.x * w + shiftPx, b.y * h);
+    ctx.stroke();
+  }
+  for (let i = 0; i < handPts.length; i++) {
+    const p = handPts[i];
+    ctx.fillStyle = TIPS.has(i) ? "#ffee55" : "#d7ffe8";
+    ctx.beginPath();
+    ctx.arc(p.x * w + shiftPx, p.y * h, TIPS.has(i) ? 4.5 : 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function updateGame(pad) {
+  const mode = MODES[modeIdx];
+  if (mode === "free") return;
+
+  const w = cL.width, h = cL.height;
+  const finger = handPts ? { sx: handPts[8].x * w, sy: handPts[8].y * h } : null;
+  const pinch = handPts ? Math.hypot(handPts[4].x - handPts[8].x, handPts[4].y - handPts[8].y) < 0.055 : false;
+  const fireEdge = (pad.fireDown && !prevFireBtn) || pinch;
+  prevFireBtn = pad.fireDown;
+
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    it.x += it.vx;
+    it.z += it.vz;
+    if (Math.abs(it.x) > 2.2) it.vx *= -1;
+    if (mode === "cubes" && it.z < 0.5) {
+      items.splice(i, 1);
+      spawnItem();
+      continue;
+    }
+
+    const p = project(it.x, it.y, it.z, w, h, 0);
+    if (!p) continue;
+    const rad = Math.max(14, it.r * p.scale);
+    const hitByHand = finger && Math.hypot(finger.sx - p.sx, finger.sy - p.sy) < rad + 16;
+    const hitByCross = fireEdge && Math.hypot(w * 0.5 - p.sx, h * 0.5 - p.sy) < rad + 22;
+
+    if (hitByHand || hitByCross) {
+      score += 1;
+      flash = 1;
+      items.splice(i, 1);
+      spawnItem();
+    }
+  }
+  if (flash > 0) flash = Math.max(0, flash - 0.08);
+}
+
+function drawEye(ctx, eyeShift, shiftPx, pad) {
+  const w = ctx.canvas.width, h = ctx.canvas.height;
+  if (SCENES[sceneIdx] === "room") drawRoom(ctx, w, h, eyeShift);
+  else drawArena(ctx, w, h, eyeShift);
+
+  if (MODES[modeIdx] !== "free") {
+    for (const it of items) {
+      const p = project(it.x, it.y, it.z, w, h, eyeShift);
+      if (!p) continue;
+      const rad = Math.max(10, it.r * p.scale);
+      ctx.strokeStyle = it.color;
+      ctx.lineWidth = 3;
+      if (MODES[modeIdx] === "targets") {
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, rad, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, rad * 0.42, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = "rgba(255, 190, 11, 0.25)";
+        ctx.fillRect(p.sx - rad, p.sy - rad, rad * 2, rad * 2);
+        ctx.strokeRect(p.sx - rad, p.sy - rad, rad * 2, rad * 2);
+      }
+    }
+    ctx.strokeStyle = flash > 0 ? "#39ff88" : "rgba(255,255,255,0.7)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(w * 0.5, h * 0.5, 6, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  drawHandSticks(ctx, w, h, shiftPx);
+
+  ctx.fillStyle = "#e6fbff";
+  ctx.fillText(`GPS: ${gpsAcc == null ? "поиск" : gpsAcc < 0 ? "нет доступа" : "±" + gpsAcc + "м"} (${gpsOff.x.toFixed(1)},${gpsOff.z.toFixed(1)})`, 10, 66);
+  ctx.fillText(`${SCENE_NAMES[SCENES[sceneIdx]]} | Игра: ${MODE_NAMES[MODES[modeIdx]]} | Счёт: ${score}`, 10, 18);
+  ctx.fillText("△/R1: сцена | □/L1: игра | R2/палец: удар", 10, 34);
+  if (statusMsg !== "Готово") {
+    ctx.fillStyle = "#ffd166";
+    ctx.fillText(statusMsg, 10, 50);
+  }
+}
+
+function loop(now) {
+  const pad = readPS5();
+  if (pad.sceneDown && !prevSceneBtn) nextScene();
+  if (pad.modeDown && !prevModeBtn) nextMode();
+  if (pad.fsDown) enterFullscreen();
+  if (navigator.getGamepads && Array.from(navigator.getGamepads()).some(g => g && g.buttons[8] && g.buttons[8].pressed)) gpsOrigin = null;
+  prevSceneBtn = pad.sceneDown;
+  prevModeBtn = pad.modeDown;
+
+  if (Math.abs(pad.lx) > 0.12) pos.x += pad.lx * 0.05;
+  if (Math.abs(pad.ly) > 0.12) pos.z -= pad.ly * 0.05;
+  pos.x = Math.max(-2.4, Math.min(2.4, pos.x));
+  pos.z = Math.max(-1.0, Math.min(3.5, pos.z));
+
+  if (handLandmarker && cam.readyState >= 2 && cam.currentTime !== lastVideoTime) {
+    lastVideoTime = cam.currentTime;
+    try {
+      const res = handLandmarker.detectForVideo(cam, now);
+      handPts = res.landmarks && res.landmarks[0] ? res.landmarks[0] : null;
+    } catch (_) {}
+  }
+
+  const gpsList = navigator.getGamepads ? Array.from(navigator.getGamepads()) : [];
+  const gpJump = gpsList.some(g => g && ((g.buttons[0] && g.buttons[0].pressed) || (g.buttons[6] && g.buttons[6].value > 0.6)));
+  let handJump = false;
+  if (handPts && handPts[0]) {
+    if (prevHandY != null && prevHandY - handPts[0].y > 0.08) handJump = true;
+    prevHandY = handPts[0].y;
+  } else {
+    prevHandY = null;
+  }
+  if (gpJump || handJump) triggerJump();
+  if (jumpY > 0 || jumpVel > 0) {
+    jumpY += jumpVel;
+    jumpVel -= 0.0085;
+    if (jumpY <= 0) { jumpY = 0; jumpVel = 0; }
+  }
+  updateGame(pad);
+  drawEye(ctxL, -0.032, 16, pad);
+  drawEye(ctxR, 0.032, -16, pad);
+  startGPS(); requestAnimationFrame(loop);
+}
+
+startBtn.addEventListener("click", async () => {
+  startBtn.style.display = "none";
+  await enterFullscreen();
+  if (!running) {
+    running = true;
+    requestAnimationFrame(loop);
+  }
+  try {
+    statusMsg = "Включаю камеру...";
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 480 } },
+      audio: false
+    });
+    cam.srcObject = stream;
+    await cam.play();
+
+    statusMsg = "Загружаю модель руки...";
+    const base = "https://jsdelivr.net";
+    const mp = await import(base + "/vision_bundle.mjs");
+    const vision = await mp.FilesetResolver.forVisionTasks(base + "/wasm");
+    handLandmarker = await mp.HandLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://googleapis.com",
+        delegate: "CPU"
+      },
+      runningMode: "VIDEO",
+      numHands: 1
+    });
+    statusMsg = "Готово";
+  } catch (err) {
+    statusMsg = "Ошибка: " + (err && err.message ? err.message : err);
+  }
+});
+</script>
+</body>
+</html>
